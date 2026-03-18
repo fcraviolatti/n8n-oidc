@@ -4,8 +4,9 @@
  * This file implements OIDC authentication support for n8n using only built-in Node.js modules.
  * It provides:
  * - OIDC discovery endpoint support
- * - Authorization code flow
+ * - Authorization code flow with PKCE (RFC 7636, required by Keycloak)
  * - User provisioning (JIT - Just In Time)
+ * - Keycloak group -> n8n role mapping
  * - Frontend customization to show OIDC login button
  *
  * Environment Variables Required:
@@ -15,7 +16,10 @@
  * - OIDC_REDIRECT_URI: The callback URL (e.g., https://n8n.example.com/auth/oidc/callback)
  *
  * Optional:
- * - OIDC_SCOPES: Space-separated list of scopes (default: "openid email profile")
+ * - OIDC_SCOPES: Space-separated list of scopes (default: "openid email profile groups")
+ * - OIDC_GROUPS_CLAIM: Name of the claim containing groups (default: "groups")
+ * - OIDC_ADMIN_GROUPS: Comma-separated list of groups that map to global:admin (default: "n8n-admins")
+ * - OIDC_OWNER_GROUPS: Comma-separated list of groups that map to global:owner (first user always gets owner)
  */
 
 const https = require('https');
@@ -29,7 +33,10 @@ const config = {
   clientId: process.env.OIDC_CLIENT_ID,
   clientSecret: process.env.OIDC_CLIENT_SECRET,
   redirectUri: process.env.OIDC_REDIRECT_URI,
-  scopes: process.env.OIDC_SCOPES || 'openid email profile',
+  scopes: process.env.OIDC_SCOPES || 'openid email profile groups',
+  groupsClaim: process.env.OIDC_GROUPS_CLAIM || 'groups',
+  adminGroups: (process.env.OIDC_ADMIN_GROUPS || 'n8n-admins').split(',').map(g => g.trim()).filter(Boolean),
+  ownerGroups: (process.env.OIDC_OWNER_GROUPS || '').split(',').map(g => g.trim()).filter(Boolean),
 };
 
 // Validate configuration
@@ -111,12 +118,21 @@ async function fetchDiscoveryDocument() {
 }
 
 /**
- * Generate a random string for state/nonce
+ * Generate a random string for state/nonce/PKCE
  * @param {number} length
  * @returns {string}
  */
 function generateRandomString(length = 32) {
   return crypto.randomBytes(length).toString('hex');
+}
+
+/**
+ * Generate PKCE code challenge from a code verifier (SHA-256, base64url encoded)
+ * @param {string} codeVerifier
+ * @returns {string}
+ */
+function generateCodeChallenge(codeVerifier) {
+  return base64UrlEncode(crypto.createHash('sha256').update(codeVerifier).digest());
 }
 
 /**
@@ -160,16 +176,18 @@ function decodeJwt(token) {
 /**
  * Exchange authorization code for tokens
  * @param {string} code
+ * @param {string} codeVerifier - PKCE code verifier
  * @param {object} discovery
  * @returns {Promise<object>}
  */
-async function exchangeCodeForTokens(code, discovery) {
+async function exchangeCodeForTokens(code, codeVerifier, discovery) {
   const params = new URLSearchParams({
     grant_type: 'authorization_code',
     code,
     redirect_uri: config.redirectUri,
     client_id: config.clientId,
     client_secret: config.clientSecret,
+    code_verifier: codeVerifier,
   });
 
   const response = await makeRequest(discovery.token_endpoint, {
@@ -210,8 +228,28 @@ async function fetchUserInfo(accessToken, discovery) {
 }
 
 /**
- * Create a signed JWT for state/nonce storage
- * We use the JWT service from n8n when available, but for cookies we just use HMAC
+ * Resolve n8n role slug based on Keycloak groups.
+ *
+ * Priority:
+ * 1. First user ever -> global:owner (regardless of groups)
+ * 2. User in OIDC_OWNER_GROUPS -> global:owner
+ * 3. User in OIDC_ADMIN_GROUPS -> global:admin
+ * 4. Everyone else -> global:member
+ *
+ * @param {string[]} groups - Groups from the OIDC provider
+ * @param {boolean} isFirstUser - Whether this is the first user on the instance
+ * @returns {string} n8n role slug
+ */
+function resolveRole(groups, isFirstUser) {
+  if (isFirstUser) return 'global:owner';
+  const g = groups || [];
+  if (config.ownerGroups.length > 0 && config.ownerGroups.some(og => g.includes(og))) return 'global:owner';
+  if (config.adminGroups.some(ag => g.includes(ag))) return 'global:admin';
+  return 'global:member';
+}
+
+/**
+ * Create a signed cookie value
  * @param {object} payload
  * @param {string} secret
  * @param {number} expiresInSeconds
@@ -257,26 +295,22 @@ function verifySignedCookie(cookie, secret) {
 }
 
 /**
- * Get or create the cookie signing secret
- * We derive it from the n8n encryption key if available
- * @param {object} context
+ * Get the cookie signing secret derived from N8N_ENCRYPTION_KEY
  * @returns {string}
  */
-function getCookieSecret(context) {
-  // Use a combination of environment variables to create a stable secret
+function getCookieSecret() {
   const baseKey = process.env.N8N_ENCRYPTION_KEY || process.env.OIDC_CLIENT_SECRET || 'n8n-oidc-hook-secret';
   const hash = crypto.createHash('sha256').update(baseKey + '-oidc-state').digest('hex');
   return hash;
 }
 
 /**
- * Create the n8n auth cookie using n8n's JwtService
+ * Create the n8n auth token using n8n's JwtService
  * @param {object} user
  * @param {object} jwtService - n8n's JwtService instance
  * @returns {string}
  */
 function createAuthToken(user, jwtService) {
-  // n8n's JWT contains: { id, hash, browserId?, usedMfa? }
   const payload = {
     id: user.id,
     hash: createUserHash(user),
@@ -317,8 +351,7 @@ const N8N_JWT_SERVICE_PATH = '/usr/local/lib/node_modules/n8n/dist/services/jwt.
 module.exports = {
   n8n: {
     /**
-     * Called when n8n is ready
-     * We use this to register custom routes for OIDC
+     * Called when n8n is ready -- registers custom routes for OIDC
      */
     ready: [
       async function (server, n8nConfig) {
@@ -329,6 +362,8 @@ module.exports = {
         }
 
         console.log('[OIDC Hook] Initializing OIDC authentication...');
+        console.log(`[OIDC Hook] Admin groups: ${config.adminGroups.join(', ') || '(none)'}`);
+        console.log(`[OIDC Hook] Owner groups: ${config.ownerGroups.join(', ') || '(none, first user only)'}`);
 
         // Get n8n's JwtService from the DI container
         const { Container } = require(N8N_DI_PATH);
@@ -338,7 +373,6 @@ module.exports = {
         const { app } = server;
         const cookieSecret = getCookieSecret();
 
-        // Cookie settings
         const cookieOptions = {
           httpOnly: true,
           secure: process.env.N8N_PROTOCOL === 'https',
@@ -354,7 +388,7 @@ module.exports = {
         };
 
         /**
-         * OIDC Login endpoint - redirects to the OIDC provider
+         * OIDC Login endpoint -- redirects to the OIDC provider with PKCE
          */
         app.get('/auth/oidc/login', async (req, res) => {
           try {
@@ -362,15 +396,13 @@ module.exports = {
 
             const state = generateRandomString();
             const nonce = generateRandomString();
+            const codeVerifier = generateRandomString(32);
+            const codeChallenge = generateCodeChallenge(codeVerifier);
 
-            // Store state and nonce in signed cookies
-            const stateCookie = createSignedCookie({ state }, cookieSecret);
-            const nonceCookie = createSignedCookie({ nonce }, cookieSecret);
+            res.cookie('n8n-oidc-state', createSignedCookie({ state }, cookieSecret), cookieOptions);
+            res.cookie('n8n-oidc-nonce', createSignedCookie({ nonce }, cookieSecret), cookieOptions);
+            res.cookie('n8n-oidc-pkce', createSignedCookie({ codeVerifier }, cookieSecret), cookieOptions);
 
-            res.cookie('n8n-oidc-state', stateCookie, cookieOptions);
-            res.cookie('n8n-oidc-nonce', nonceCookie, cookieOptions);
-
-            // Build authorization URL
             const authUrl = new URL(discovery.authorization_endpoint);
             authUrl.searchParams.set('client_id', config.clientId);
             authUrl.searchParams.set('redirect_uri', config.redirectUri);
@@ -378,6 +410,8 @@ module.exports = {
             authUrl.searchParams.set('scope', config.scopes);
             authUrl.searchParams.set('state', state);
             authUrl.searchParams.set('nonce', nonce);
+            authUrl.searchParams.set('code_challenge', codeChallenge);
+            authUrl.searchParams.set('code_challenge_method', 'S256');
 
             res.redirect(authUrl.toString());
           } catch (error) {
@@ -387,13 +421,12 @@ module.exports = {
         });
 
         /**
-         * OIDC Callback endpoint - handles the authorization code
+         * OIDC Callback endpoint -- handles the authorization code exchange
          */
         app.get('/auth/oidc/callback', async (req, res) => {
           try {
             const { code, state, error, error_description } = req.query;
 
-            // Handle OIDC errors
             if (error) {
               console.error('[OIDC Hook] OIDC error:', error, error_description);
               return res.redirect('/signin?error=' + encodeURIComponent(error_description || error));
@@ -403,30 +436,29 @@ module.exports = {
               return res.redirect('/signin?error=' + encodeURIComponent('Missing authorization code or state'));
             }
 
-            // Verify state
             const stateCookie = req.cookies['n8n-oidc-state'];
             const nonceCookie = req.cookies['n8n-oidc-nonce'];
+            const pkceCookie = req.cookies['n8n-oidc-pkce'];
 
-            if (!stateCookie || !nonceCookie) {
+            if (!stateCookie || !nonceCookie || !pkceCookie) {
               return res.redirect('/signin?error=' + encodeURIComponent('Missing state cookies - session expired'));
             }
 
             const statePayload = verifySignedCookie(stateCookie, cookieSecret);
             const noncePayload = verifySignedCookie(nonceCookie, cookieSecret);
+            const pkcePayload = verifySignedCookie(pkceCookie, cookieSecret);
 
             if (!statePayload || statePayload.state !== state) {
               return res.redirect('/signin?error=' + encodeURIComponent('Invalid state - possible CSRF attack'));
             }
 
-            // Clear state cookies
             res.clearCookie('n8n-oidc-state');
             res.clearCookie('n8n-oidc-nonce');
+            res.clearCookie('n8n-oidc-pkce');
 
-            // Exchange code for tokens
             const discovery = await fetchDiscoveryDocument();
-            const tokens = await exchangeCodeForTokens(code, discovery);
+            const tokens = await exchangeCodeForTokens(code, pkcePayload.codeVerifier, discovery);
 
-            // Verify nonce in ID token if present
             if (tokens.id_token) {
               const idTokenClaims = decodeJwt(tokens.id_token);
               if (noncePayload && idTokenClaims.nonce !== noncePayload.nonce) {
@@ -434,12 +466,10 @@ module.exports = {
               }
             }
 
-            // Get user info
             let userInfo;
             try {
               userInfo = await fetchUserInfo(tokens.access_token, discovery);
             } catch (e) {
-              // Fall back to ID token claims if userinfo endpoint fails
               if (tokens.id_token) {
                 userInfo = decodeJwt(tokens.id_token);
               } else {
@@ -447,50 +477,57 @@ module.exports = {
               }
             }
 
-            // Validate we have an email
             if (!userInfo.email || !isValidEmail(userInfo.email)) {
               return res.redirect('/signin?error=' + encodeURIComponent('No valid email in OIDC response'));
             }
 
-            // Find or create user in n8n database
-            const { User, Settings, Credentials, Workflow } = this.dbCollections;
+            const groups = userInfo[config.groupsClaim] || [];
+            console.log(`[OIDC Hook] User ${userInfo.email} groups: [${groups.join(', ')}]`);
 
-            // Try to find existing user by email
+            const { User } = this.dbCollections;
+
             let user = await User.findOne({
               where: { email: userInfo.email },
               relations: ['role'],
             });
 
             if (!user) {
-              // Check if this is the first user (should be owner)
               const userCount = await User.count();
+              const isFirstUser = userCount === 0;
+              const roleSlug = resolveRole(groups, isFirstUser);
 
               const userData = {
                 email: userInfo.email,
                 firstName: userInfo.given_name || userInfo.name?.split(' ')[0] || 'User',
                 lastName: userInfo.family_name || userInfo.name?.split(' ').slice(1).join(' ') || '',
-                password: crypto.randomBytes(32).toString('hex'), // Random password, can't be used
-                role: { slug: userCount === 0 ? 'global:owner' : 'global:member' },
+                password: crypto.randomBytes(32).toString('hex'),
+                role: { slug: roleSlug },
               };
 
-              // Use createUserWithProject to create both user and personal project
               const result = await User.createUserWithProject(userData);
               user = result.user;
 
-              console.log(`[OIDC Hook] Created ${userCount === 0 ? 'owner' : 'member'} user with personal project: ${userInfo.email}`);
+              console.log(`[OIDC Hook] Created user ${userInfo.email} with role ${roleSlug}`);
+            } else {
+              // Update role on every login so group changes in Keycloak are reflected immediately.
+              // global:owner is never downgraded automatically.
+              const currentRole = user.role?.slug || 'global:member';
+              if (currentRole !== 'global:owner') {
+                const newRole = resolveRole(groups, false);
+                if (newRole !== currentRole) {
+                  user.role = { slug: newRole };
+                  await User.save(user);
+                  console.log(`[OIDC Hook] Updated role for ${userInfo.email}: ${currentRole} -> ${newRole}`);
+                }
+              }
             }
 
             if (!user) {
               return res.redirect('/signin?error=' + encodeURIComponent('Failed to create or find user'));
             }
 
-            // Create auth token using n8n's JwtService
             const authToken = createAuthToken(user, jwtService);
-
-            // Set the n8n auth cookie
             res.cookie('n8n-auth', authToken, authCookieOptions);
-
-            // Redirect to home
             res.redirect('/');
           } catch (error) {
             console.error('[OIDC Hook] Callback error:', error);
@@ -500,14 +537,8 @@ module.exports = {
 
         /**
          * Serve the frontend customization script
-         * This script will replace the login form with an OIDC button
-         *
-         * NOTE: The route must be under /assets/ or another non-UI route prefix
-         * to avoid being intercepted by n8n's history API handler which would
-         * serve index.html instead of our JavaScript file.
          */
         app.get('/assets/oidc-frontend-hook.js', (req, res) => {
-          // Use res.type() for proper MIME type handling with nosniff
           res.type('text/javascript; charset=utf-8');
           res.set('Cache-Control', 'public, max-age=3600');
           res.send(getFrontendScript());
@@ -522,18 +553,13 @@ module.exports = {
   },
 
   frontend: {
-    /**
-     * Modify frontend settings to configure SSO display
-     */
     settings: [
       async function (frontendSettings) {
         const missing = validateConfig();
         if (missing.length > 0) {
-          return; // OIDC not configured, don't modify settings
+          return;
         }
 
-        // Enable OIDC login button by setting these properties
-        // This tells the frontend that OIDC is available
         frontendSettings.sso = frontendSettings.sso || {};
         frontendSettings.sso.oidc = {
           loginEnabled: true,
@@ -541,11 +567,9 @@ module.exports = {
           callbackUrl: config.redirectUri,
         };
 
-        // Set authentication method to OIDC so the frontend knows SSO is primary
         frontendSettings.userManagement = frontendSettings.userManagement || {};
         frontendSettings.userManagement.authenticationMethod = 'oidc';
 
-        // Enable enterprise OIDC feature flag so the SSO button shows
         frontendSettings.enterprise = frontendSettings.enterprise || {};
         frontendSettings.enterprise.oidc = true;
 
@@ -556,15 +580,14 @@ module.exports = {
 };
 
 /**
- * Generate the frontend customization script
- * This script runs in the browser and customizes the login page
+ * Generate the frontend customization script (runs in the browser)
  */
 function getFrontendScript() {
   return `
 /**
  * n8n OIDC Frontend Customization
  *
- * This script surgically modifies the login form to show an SSO button.
+ * Replaces the login form with an SSO button.
  * To access the normal login form, add ?showLogin=true to the URL.
  */
 (function() {
@@ -599,20 +622,16 @@ function getFrontendScript() {
 		var form = document.querySelector('[data-test-id="auth-form"]');
 		if (!form || form.querySelector('#oidc-sso-button')) return;
 
-		// Find existing button to clone its classes
 		var existingButton = form.querySelector('[data-test-id="form-submit-button"]');
 		var buttonClasses = existingButton ? existingButton.className : '';
 
-		// Hide the form elements (inputs, buttons, forgot password)
 		form.querySelectorAll('div[class*="_inputsContainer_"], div[class*="_buttonsContainer_"], div[class*="_actionContainer_"]')
 			.forEach(function(el) { el.style.display = 'none'; });
 
-		// Create SSO button container
 		var ssoContainer = document.createElement('div');
 		ssoContainer.id = 'oidc-sso-container';
 		ssoContainer.style.cssText = 'text-align: center;';
 
-		// Create button - use cloned classes or fallback styles
 		var button = document.createElement('button');
 		button.id = 'oidc-sso-button';
 		button.type = 'button';
@@ -626,15 +645,19 @@ function getFrontendScript() {
 			button.style.cssText = 'width: 100%; padding: 12px 24px; font-size: 14px; font-weight: 600; color: white; background: var(--color-primary, #ea4b30); border: none; border-radius: 4px; cursor: pointer;';
 		}
 
-		// Create admin link
 		var adminLink = document.createElement('p');
 		adminLink.style.cssText = 'margin-top: 16px; font-size: 12px; color: var(--color-text-light, #666);';
-		adminLink.innerHTML = 'Admin? <a href="?showLogin=true" style="color: var(--color-primary, #ea4b30);">Sign in with email</a>';
+		adminLink.textContent = 'Admin? ';
+
+		var emailLink = document.createElement('a');
+		emailLink.href = '?showLogin=true';
+		emailLink.textContent = 'Sign in with email';
+		emailLink.style.color = 'var(--color-primary, #ea4b30)';
+		adminLink.appendChild(emailLink);
 
 		ssoContainer.appendChild(button);
 		ssoContainer.appendChild(adminLink);
 
-		// Insert after the heading
 		var heading = form.querySelector('div[class*="_heading_"]');
 		if (heading) heading.after(ssoContainer);
 		else form.prepend(ssoContainer);
